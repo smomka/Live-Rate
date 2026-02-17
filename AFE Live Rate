@@ -1,0 +1,498 @@
+// ==UserScript==
+// @name         AFE Workforce Live Leaderboard
+// @namespace    https://flow-sortation-na.amazon.com
+// @version      1.0.0
+// @description  Live ranked leaderboard with AA photos on the workforce page — updates every 15s
+// @author       mcdowmal
+// @match        https://flow-sortation-na.amazon.com/*
+// @match        https://flow-sortation-na-preprod.aka.amazon.com/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    /* ========== ROUTE GUARD ========== */
+    function isWorkforcePage() {
+        return location.hash.indexOf('/afe/workforce') !== -1;
+    }
+    if (!isWorkforcePage()) {
+        window.addEventListener('hashchange', function () {
+            if (isWorkforcePage()) location.reload();
+        });
+        return;
+    }
+
+    /* ========== CONFIG ========== */
+    var FC = location.pathname.split('/')[1] || 'SSP2';
+    var BASE = location.origin;
+    var PHOTO = 'https://badgephotos.corp.amazon.com/?uid=';
+    var AVATAR = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%2394a3b8'%3E%3Ccircle cx='12' cy='8' r='4'/%3E%3Cpath d='M12 14c-5 0-8 2.5-8 5v1h16v-1c0-2.5-3-5-8-5z'/%3E%3C/svg%3E";
+    var RATE_WINDOW = 5;          // minutes
+    var REFRESH_MS = 15000;       // poll every 15s
+    var MAX_SHOW = 50;            // max per column
+
+    /* ========== STATE ========== */
+    var board = { induct: [], rebin: [], pack: [] };
+    var container = null;
+    var lastUpdate = null;
+
+    /* ========== RATE EXTRACTION ========== */
+    function getRate(r) {
+        var mul = 60 / RATE_WINDOW;
+        var uph = ['uph', 'UPH', 'unitsPerHour'];
+        for (var i = 0; i < uph.length; i++) {
+            var v = r[uph[i]];
+            if (v && !isNaN(v) && v >= 80) return Math.round(v);
+        }
+        var qf = ['quantity', 'count', 'units', 'totalUnits', 'scans', 'items'];
+        for (var j = 0; j < qf.length; j++) {
+            var q = r[qf[j]];
+            if (q && !isNaN(q) && q > 0) return Math.round(q * mul);
+        }
+        var rf = ['rate', 'Rate', 'scanRate', 'throughput'];
+        for (var k = 0; k < rf.length; k++) {
+            var rv = r[rf[k]];
+            if (rv && !isNaN(rv) && rv > 0) return Math.round(rv < 100 ? rv * mul : rv);
+        }
+        var best = 0;
+        Object.keys(r).forEach(function (key) {
+            if (key === 'user' || key === 'login' || key === 'userId') return;
+            var n = r[key];
+            if (typeof n === 'number' && n > 0) {
+                var c = n < 100 ? n * mul : n;
+                if (c > best && c <= 1200) best = c;
+            }
+        });
+        return Math.round(best);
+    }
+
+    function getLogin(r) {
+        return r.user || r.login || r.userId || r.associateLogin || '';
+    }
+
+    /* ========== DEDUP ========== */
+    function dedupList(list) {
+        var seen = {};
+        var out = [];
+        for (var i = 0; i < list.length; i++) {
+            var key = list[i].login;
+            if (!seen[key]) {
+                seen[key] = true;
+                out.push(list[i]);
+            }
+        }
+        return out;
+    }
+
+    /* ========== FETCH ========== */
+    function fetchData() {
+        var url = BASE + '/' + FC + '/afe/userRates/INDUCT,REBIN,PACK/' + RATE_WINDOW;
+        fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (!data) return;
+
+                var induct = data.INDUCT || {};
+                var rebin = data.REBIN || {};
+                var pack = data.PACK || {};
+
+                var li = [], lr = [], lp = [];
+
+                Object.keys(induct).forEach(function (sid) {
+                    (induct[sid] || []).forEach(function (r) {
+                        var login = getLogin(r);
+                        if (!login) return;
+                        li.push({ login: login, station: sid, rate: getRate(r) });
+                    });
+                });
+
+                Object.keys(rebin).forEach(function (sid) {
+                    (rebin[sid] || []).forEach(function (r) {
+                        var login = getLogin(r);
+                        if (!login) return;
+                        lr.push({ login: login, station: sid, rate: getRate(r) });
+                    });
+                });
+
+                Object.keys(pack).forEach(function (key) {
+                    (pack[key] || []).forEach(function (r) {
+                        var login = getLogin(r);
+                        if (!login) return;
+                        lp.push({ login: login, station: key, rate: getRate(r) });
+                    });
+                });
+
+                li.sort(function (a, b) { return b.rate - a.rate; });
+                lr.sort(function (a, b) { return b.rate - a.rate; });
+                lp.sort(function (a, b) { return b.rate - a.rate; });
+
+                board.induct = dedupList(li).slice(0, MAX_SHOW);
+                board.rebin = dedupList(lr).slice(0, MAX_SHOW);
+                board.pack = dedupList(lp).slice(0, MAX_SHOW);
+                lastUpdate = new Date();
+
+                render();
+            })
+            .catch(function (e) {
+                console.warn('[WF-LB] Fetch error:', e);
+            });
+    }
+
+    /* ========== CSS ========== */
+    function injectCSS() {
+        if (document.getElementById('wf-lb-css')) return;
+        var s = document.createElement('style');
+        s.id = 'wf-lb-css';
+        s.textContent = [
+            '#wf-lb{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:16px auto;max-width:1600px;padding:0 12px}',
+
+            /* Header */
+            '.wf-hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:8px}',
+            '.wf-title{font-size:24px;font-weight:900;color:#1a1a2e;margin:0;display:flex;align-items:center;gap:10px}',
+            '.wf-title .wf-icon{font-size:28px}',
+            '.wf-meta{font-size:11px;color:#94a3b8;font-style:italic}',
+            '.wf-badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:700;background:#dcfce7;color:#059669;margin-left:6px}',
+
+            /* Grid */
+            '.wf-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}',
+            '@media(max-width:1000px){.wf-grid{grid-template-columns:1fr}}',
+
+            /* Column */
+            '.wf-col{background:#0f172a;border-radius:16px;overflow:hidden;box-shadow:0 8px 32px rgba(0,0,0,.25)}',
+            '.wf-col-hdr{padding:16px 20px;font-size:16px;font-weight:800;text-transform:uppercase;letter-spacing:1.5px;display:flex;align-items:center;justify-content:space-between}',
+            '.wf-col-hdr .wf-cnt{font-size:11px;font-weight:500;opacity:.7}',
+            '.wf-col.wf-induct .wf-col-hdr{background:linear-gradient(135deg,#f59e0b,#d97706);color:#fff}',
+            '.wf-col.wf-rebin .wf-col-hdr{background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff}',
+            '.wf-col.wf-pack .wf-col-hdr{background:linear-gradient(135deg,#0ea5e9,#0369a1);color:#fff}',
+
+            /* Podium */
+            '.wf-podium{display:flex;align-items:flex-end;justify-content:center;gap:12px;padding:20px 16px 14px;background:rgba(0,0,0,.25)}',
+            '.wf-pod{display:flex;flex-direction:column;align-items:center;gap:5px;transition:transform .2s}',
+            '.wf-pod:hover{transform:scale(1.05)}',
+            '.wf-pod-img{border-radius:50%;object-fit:cover;background:#1e293b}',
+            '.wf-pod-1 .wf-pod-img{width:64px;height:64px;border:3px solid #fbbf24;box-shadow:0 0 20px rgba(251,191,36,.5)}',
+            '.wf-pod-2 .wf-pod-img{width:52px;height:52px;border:3px solid #94a3b8;box-shadow:0 0 12px rgba(148,163,184,.3)}',
+            '.wf-pod-3 .wf-pod-img{width:48px;height:48px;border:3px solid #d97706;box-shadow:0 0 12px rgba(217,119,6,.3)}',
+            '.wf-pod-nm{font-size:10px;font-weight:700;color:#e2e8f0;text-transform:uppercase;max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}',
+            '.wf-pod-stn{font-size:8px;color:#64748b;max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+            '.wf-pod-rt{font-size:18px;font-weight:900;font-variant-numeric:tabular-nums}',
+            '.wf-pod-place{font-size:11px;font-weight:900;width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center}',
+            '.wf-pod-1 .wf-pod-place{background:#fbbf24;color:#1a1a2e}',
+            '.wf-pod-2 .wf-pod-place{background:#94a3b8;color:#1a1a2e}',
+            '.wf-pod-3 .wf-pod-place{background:#d97706;color:#fff}',
+
+            /* List */
+            '.wf-list{padding:4px 0;max-height:640px;overflow-y:auto}',
+            '.wf-list::-webkit-scrollbar{width:5px}',
+            '.wf-list::-webkit-scrollbar-track{background:transparent}',
+            '.wf-list::-webkit-scrollbar-thumb{background:#334155;border-radius:3px}',
+
+            /* Row */
+            '.wf-row{display:flex;align-items:center;padding:7px 14px;gap:10px;transition:background .15s;cursor:default;border-bottom:1px solid rgba(255,255,255,.03)}',
+            '.wf-row:hover{background:rgba(255,255,255,.06)}',
+
+            '.wf-rank{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:12px;flex-shrink:0;font-variant-numeric:tabular-nums}',
+            '.wf-rk-1{background:linear-gradient(135deg,#fbbf24,#f59e0b);color:#1a1a2e;box-shadow:0 2px 10px rgba(251,191,36,.4)}',
+            '.wf-rk-2{background:linear-gradient(135deg,#d1d5db,#94a3b8);color:#1a1a2e;box-shadow:0 2px 8px rgba(148,163,184,.3)}',
+            '.wf-rk-3{background:linear-gradient(135deg,#d97706,#92400e);color:#fff;box-shadow:0 2px 8px rgba(217,119,6,.3)}',
+            '.wf-rk-n{background:#1e293b;color:#64748b}',
+            '.wf-rk-top10{background:#1e293b;color:#e2e8f0}',
+
+            '.wf-photo{width:38px;height:38px;border-radius:50%;object-fit:cover;border:2px solid #1e293b;flex-shrink:0;background:#1e293b;transition:border-color .2s}',
+            '.wf-row:nth-child(1) .wf-photo{border-color:#fbbf24}',
+            '.wf-row:nth-child(2) .wf-photo{border-color:#94a3b8}',
+            '.wf-row:nth-child(3) .wf-photo{border-color:#d97706}',
+
+            '.wf-info{flex:1;min-width:0}',
+            '.wf-login{font-size:13px;font-weight:700;color:#e2e8f0;text-transform:uppercase;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+            '.wf-stn{font-size:9px;color:#475569;text-transform:uppercase;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}',
+            '.wf-bar-bg{height:5px;background:#0f172a;border-radius:3px;margin-top:4px;overflow:hidden}',
+            '.wf-bar-fill{height:100%;border-radius:3px;transition:width .6s ease}',
+
+            '.wf-rate-wrap{text-align:right;flex-shrink:0;min-width:55px}',
+            '.wf-rate{font-size:19px;font-weight:900;font-variant-numeric:tabular-nums;line-height:1.1}',
+            '.wf-rate-g{color:#34d399}',
+            '.wf-rate-y{color:#fbbf24}',
+            '.wf-rate-r{color:#f87171}',
+            '.wf-rate-z{color:#334155}',
+            '.wf-uph-lbl{font-size:8px;color:#475569;text-transform:uppercase;letter-spacing:.6px}',
+
+            '.wf-empty{padding:40px;text-align:center;color:#334155;font-size:13px;font-style:italic}',
+
+            /* Hover card */
+            '.wf-hover{display:none;position:fixed;z-index:99999;background:#0f172a;border:1px solid #1e293b;border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.5);padding:16px;min-width:200px;text-align:center}',
+            '.wf-hover img{width:72px;height:72px;border-radius:50%;object-fit:cover;border:3px solid #334155}',
+            '.wf-hover-nm{font-size:15px;font-weight:800;color:#e2e8f0;margin-top:8px;text-transform:uppercase}',
+            '.wf-hover-role{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.8px;margin-top:3px}',
+            '.wf-hover-stn{font-size:10px;color:#475569;margin-top:2px}',
+            '.wf-hover-rate{font-size:36px;font-weight:900;margin-top:6px;font-variant-numeric:tabular-nums;line-height:1}',
+            '.wf-hover-lbl{font-size:9px;color:#475569;text-transform:uppercase;letter-spacing:.6px;margin-top:2px}'
+        ].join('\n');
+        document.head.appendChild(s);
+    }
+
+    /* ========== RENDER HELPERS ========== */
+    function rateColor(rate, max) {
+        if (!rate) return 'wf-rate-z';
+        var pct = max > 0 ? rate / max : 0;
+        if (pct >= 0.65) return 'wf-rate-g';
+        if (pct >= 0.4) return 'wf-rate-y';
+        return 'wf-rate-r';
+    }
+
+    function barColor(rate, max) {
+        var pct = max > 0 ? rate / max : 0;
+        if (pct >= 0.65) return '#34d399';
+        if (pct >= 0.4) return '#fbbf24';
+        return '#f87171';
+    }
+
+    function rankCls(rank) {
+        if (rank === 1) return 'wf-rk-1';
+        if (rank === 2) return 'wf-rk-2';
+        if (rank === 3) return 'wf-rk-3';
+        if (rank <= 10) return 'wf-rk-top10';
+        return 'wf-rk-n';
+    }
+
+    /* ========== PODIUM ========== */
+    function renderPodium(list) {
+        if (list.length < 3) return '';
+        var top = list.slice(0, 3);
+        var order = [
+            { u: top[1], cls: 'wf-pod-2', rank: 2 },
+            { u: top[0], cls: 'wf-pod-1', rank: 1 },
+            { u: top[2], cls: 'wf-pod-3', rank: 3 }
+        ];
+        var maxR = top[0].rate || 1;
+        var h = '<div class="wf-podium">';
+        for (var i = 0; i < 3; i++) {
+            var o = order[i];
+            var u = o.u;
+            var rc = rateColor(u.rate, maxR);
+            h += '<div class="wf-pod ' + o.cls + '">' +
+                '<img class="wf-pod-img" src="' + PHOTO + encodeURIComponent(u.login) + '" onerror="this.src=\'' + AVATAR + '\'">' +
+                '<span class="wf-pod-nm" title="' + u.login + '">' + u.login + '</span>' +
+                '<span class="wf-pod-stn">' + (u.station || '') + '</span>' +
+                '<span class="wf-pod-rt ' + rc + '">' + u.rate + '</span>' +
+                '<span class="wf-pod-place">' + o.rank + '</span>' +
+                '</div>';
+        }
+        return h + '</div>';
+    }
+
+    /* ========== COLUMN ========== */
+    function renderColumn(list, label, colCls, roleLabel) {
+        var hasPod = list.length >= 3;
+        var startIdx = hasPod ? 3 : 0;
+        var maxRate = list.length > 0 ? list[0].rate || 1 : 1;
+
+        var h = '<div class="wf-col ' + colCls + '">';
+        h += '<div class="wf-col-hdr"><span>' + label + '</span><span class="wf-cnt">' + list.length + ' AAs</span></div>';
+
+        if (hasPod) h += renderPodium(list);
+
+        h += '<div class="wf-list">';
+
+        if (list.length === 0) {
+            h += '<div class="wf-empty">No active AAs</div>';
+        } else {
+            for (var i = startIdx; i < list.length; i++) {
+                var u = list[i];
+                var rank = i + 1;
+                var rc = rateColor(u.rate, maxRate);
+                var barPct = maxRate > 0 ? Math.round(u.rate / maxRate * 100) : 0;
+                var bc = barColor(u.rate, maxRate);
+
+                h += '<div class="wf-row" data-login="' + u.login + '" data-stn="' + (u.station || '') + '" data-rate="' + u.rate + '" data-role="' + roleLabel + '">' +
+                    '<span class="wf-rank ' + rankCls(rank) + '">' + rank + '</span>' +
+                    '<img class="wf-photo" src="' + PHOTO + encodeURIComponent(u.login) + '" onerror="this.src=\'' + AVATAR + '\'">' +
+                    '<div class="wf-info">' +
+                    '<div class="wf-login">' + u.login + '</div>' +
+                    '<div class="wf-stn">' + (u.station || '') + '</div>' +
+                    '<div class="wf-bar-bg"><div class="wf-bar-fill" style="width:' + barPct + '%;background:' + bc + '"></div></div>' +
+                    '</div>' +
+                    '<div class="wf-rate-wrap">' +
+                    '<div class="wf-rate ' + rc + '">' + u.rate + '</div>' +
+                    '<div class="wf-uph-lbl">UPH</div>' +
+                    '</div>' +
+                    '</div>';
+            }
+        }
+
+        h += '</div></div>';
+        return h;
+    }
+
+    /* ========== MAIN RENDER ========== */
+    function render() {
+        if (!container) return;
+
+        var ts = lastUpdate ? lastUpdate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+        var total = board.induct.length + board.rebin.length + board.pack.length;
+
+        var h = '<div class="wf-hdr">' +
+            '<h1 class="wf-title"><span class="wf-icon">🏆</span> Peccy Power Leaderboard<span class="wf-badge">LIVE</span></h1>' +
+            '<div class="wf-meta">Updated ' + ts + ' · ' + RATE_WINDOW + '-min rate window · ' + total + ' active AAs · refreshes every ' + (REFRESH_MS / 1000) + 's</div>' +
+            '</div>';
+
+        h += '<div class="wf-grid">';
+        h += renderColumn(board.induct, 'INDUCT LEADERBOARD', 'wf-induct', 'INDUCTOR');
+        h += renderColumn(board.rebin, 'REBIN LEADERBOARD', 'wf-rebin', 'REBINNER');
+        h += renderColumn(board.pack, 'PACK LEADERBOARD', 'wf-pack', 'PACKER');
+        h += '</div>';
+
+        container.innerHTML = h;
+        bindHover();
+    }
+
+    /* ========== HOVER CARDS ========== */
+    function bindHover() {
+        if (!container) return;
+        var card = null;
+
+        container.querySelectorAll('.wf-row').forEach(function (row) {
+            row.addEventListener('mouseenter', function () {
+                var login = row.getAttribute('data-login');
+                var stn = row.getAttribute('data-stn');
+                var rate = parseInt(row.getAttribute('data-rate')) || 0;
+                var role = row.getAttribute('data-role');
+                if (!login) return;
+
+                var maxR = 1;
+                if (role === 'INDUCTOR' && board.induct.length) maxR = board.induct[0].rate;
+                if (role === 'REBINNER' && board.rebin.length) maxR = board.rebin[0].rate;
+                if (role === 'PACKER' && board.pack.length) maxR = board.pack[0].rate;
+
+                var rc = rateColor(rate, maxR);
+                var roleColor = role === 'INDUCTOR' ? '#f59e0b' : role === 'REBINNER' ? '#8b5cf6' : '#0ea5e9';
+
+                card = document.createElement('div');
+                card.className = 'wf-hover';
+                card.innerHTML =
+                    '<img src="' + PHOTO + encodeURIComponent(login) + '" onerror="this.src=\'' + AVATAR + '\'" style="border-color:' + roleColor + '">' +
+                    '<div class="wf-hover-nm">' + login + '</div>' +
+                    '<div class="wf-hover-role" style="color:' + roleColor + '">' + role + '</div>' +
+                    '<div class="wf-hover-stn">' + stn + '</div>' +
+                    '<div class="wf-hover-rate ' + rc + '">' + rate + '</div>' +
+                    '<div class="wf-hover-lbl">UPH (' + RATE_WINDOW + ' min)</div>';
+
+                document.body.appendChild(card);
+                var rect = row.getBoundingClientRect();
+                card.style.display = 'block';
+
+                var left = rect.right + 12;
+                if (left + 220 > window.innerWidth) left = rect.left - 220;
+                card.style.left = Math.max(8, left) + 'px';
+
+                if (rect.top > 300) {
+                    card.style.bottom = (window.innerHeight - rect.top - rect.height / 2 + 60) + 'px';
+                    card.style.top = 'auto';
+                } else {
+                    card.style.top = (rect.top + rect.height / 2 - 60) + 'px';
+                    card.style.bottom = 'auto';
+                }
+            });
+
+            row.addEventListener('mouseleave', function () {
+                if (card) { card.remove(); card = null; }
+            });
+        });
+
+        /* Podium hover too */
+        container.querySelectorAll('.wf-pod').forEach(function (pod) {
+            pod.addEventListener('mouseenter', function () {
+                var nm = pod.querySelector('.wf-pod-nm');
+                var rt = pod.querySelector('.wf-pod-rt');
+                var stn = pod.querySelector('.wf-pod-stn');
+                if (!nm) return;
+
+                var login = nm.getAttribute('title') || nm.textContent;
+                var rate = parseInt(rt ? rt.textContent : '0') || 0;
+                var station = stn ? stn.textContent : '';
+
+                var col = pod.closest('.wf-col');
+                var roleLabel = 'AA';
+                var roleColor = '#94a3b8';
+                if (col && col.classList.contains('wf-induct')) { roleLabel = 'INDUCTOR'; roleColor = '#f59e0b'; }
+                if (col && col.classList.contains('wf-rebin')) { roleLabel = 'REBINNER'; roleColor = '#8b5cf6'; }
+                if (col && col.classList.contains('wf-pack')) { roleLabel = 'PACKER'; roleColor = '#0ea5e9'; }
+
+                var maxR = 1;
+                if (roleLabel === 'INDUCTOR' && board.induct.length) maxR = board.induct[0].rate;
+                if (roleLabel === 'REBINNER' && board.rebin.length) maxR = board.rebin[0].rate;
+                if (roleLabel === 'PACKER' && board.pack.length) maxR = board.pack[0].rate;
+
+                var rc = rateColor(rate, maxR);
+
+                card = document.createElement('div');
+                card.className = 'wf-hover';
+                card.innerHTML =
+                    '<img src="' + PHOTO + encodeURIComponent(login) + '" onerror="this.src=\'' + AVATAR + '\'" style="border-color:' + roleColor + '">' +
+                    '<div class="wf-hover-nm">' + login + '</div>' +
+                    '<div class="wf-hover-role" style="color:' + roleColor + '">' + roleLabel + '</div>' +
+                    '<div class="wf-hover-stn">' + station + '</div>' +
+                    '<div class="wf-hover-rate ' + rc + '">' + rate + '</div>' +
+                    '<div class="wf-hover-lbl">UPH (' + RATE_WINDOW + ' min)</div>';
+
+                document.body.appendChild(card);
+                var rect = pod.getBoundingClientRect();
+                card.style.display = 'block';
+                card.style.left = Math.max(8, rect.left - 40) + 'px';
+                card.style.bottom = (window.innerHeight - rect.top + 8) + 'px';
+                card.style.top = 'auto';
+            });
+
+            pod.addEventListener('mouseleave', function () {
+                if (card) { card.remove(); card = null; }
+            });
+        });
+    }
+
+    /* ========== INIT ========== */
+    function init() {
+        var attempts = 0;
+        var check = setInterval(function () {
+            attempts++;
+            var target = document.querySelector('.workforce-report') ||
+                document.querySelector('[ng-view]') ||
+                document.querySelector('.main-content') ||
+                document.querySelector('#content');
+
+            if (target || attempts > 30) {
+                clearInterval(check);
+                if (!target) target = document.body;
+
+                injectCSS();
+
+                container = document.createElement('div');
+                container.id = 'wf-lb';
+
+                /* Insert at top */
+                if (target.firstChild) {
+                    target.insertBefore(container, target.firstChild);
+                } else {
+                    target.appendChild(container);
+                }
+
+                /* Initial loading state */
+                container.innerHTML = '<div class="wf-hdr"><h1 class="wf-title"><span class="wf-icon">🏆</span> Peccy Power Leaderboard<span class="wf-badge">LOADING</span></h1></div>';
+
+                /* First fetch */
+                fetchData();
+
+                /* Poll */
+                setInterval(fetchData, REFRESH_MS);
+
+                /* Auto-reload every 5 min to keep session fresh */
+                setTimeout(function () { location.reload(); }, 300000);
+
+                console.log('[WF-LB] v1.0.0 active on workforce page — ' + RATE_WINDOW + 'min window, ' + (REFRESH_MS / 1000) + 's refresh');
+            }
+        }, 500);
+    }
+
+    init();
+})();
